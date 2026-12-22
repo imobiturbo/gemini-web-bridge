@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)/scripts/orca_tasks_mcp.py"
+UNIT="orca-tasks-mcp.service"
+KS_DIR="${HOME}/.config/principal"
+KS_OFF="${KS_DIR}/orca-mcp-desligado"
+KS_RO="${KS_DIR}/orca-mcp-somente-leitura"
+
+if [[ -z "${XDG_RUNTIME_DIR:-}" && -d "/run/user/$(id -u)" ]]; then
+  XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  export XDG_RUNTIME_DIR
+fi
+if [[ ( -z "${DBUS_SESSION_BUS_ADDRESS:-}" || "${DBUS_SESSION_BUS_ADDRESS}" == *"/nonexistent/agy-sem-chaveiro" ) && -n "${XDG_RUNTIME_DIR:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
+
+usage() {
+  cat <<'EOF'
+Uso: orca-mcp <comando>
+
+  status                    Mostra estado do serviço, modo, tools e tokens ativos (sem segredos)
+  config                    Imprime URL, client_id, client_secret e PIN (sensível!)
+  selftest                  Executa teste ponta-a-ponta via Tailscale Funnel (OAuth + MCP + travas)
+  reiniciar                 Reinicia orca-tasks-mcp.service
+  logs [N]                  Mostra últimas N linhas do journald (padrão 30)
+  auditoria [N]             Mostra últimas N linhas do audit.jsonl (padrão 25)
+  somente-leitura on|off    Ativa/desativa modo leitura (bloqueia escrita/shell/despacho)
+  desligar on|off           Ativa/desativa kill switch total das tools
+  rotacionar-pin            Gera novo PIN de aprovação de 6 dígitos
+  revogar                   Revoga todos os tokens OAuth ativos imediatamente
+EOF
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+  status)
+    systemctl --user is-active "$UNIT" 2>/dev/null | sed 's/^/systemd: /' || true
+    python3 "$SCRIPT" --status
+    ;;
+  config)
+    python3 "$SCRIPT" --print-config
+    ;;
+  selftest)
+    python3 "$SCRIPT" --selftest
+    ;;
+  reiniciar)
+    systemctl --user restart "$UNIT"
+    systemctl --user is-active "$UNIT"
+    ;;
+  logs)
+    journalctl --user -u "$UNIT" -n "${1:-30}" --no-pager
+    ;;
+  auditoria)
+    tail -n "${1:-25}" "${HOME}/.local/state/orca-tasks-mcp/audit.jsonl" 2>/dev/null || echo "(vazio)"
+    ;;
+  somente-leitura)
+    mkdir -p "$KS_DIR"
+    case "${1:-}" in
+      on)  touch "$KS_RO"; echo "OK: modo somente-leitura ATIVADO ($KS_RO)" ;;
+      off) rm -f "$KS_RO"; echo "OK: modo somente-leitura DESATIVADO" ;;
+      *)   echo "Use: orca-mcp somente-leitura on|off" >&2; exit 2 ;;
+    esac
+    ;;
+  desligar)
+    mkdir -p "$KS_DIR"
+    case "${1:-}" in
+      on)  touch "$KS_OFF"; echo "OK: kill switch ATIVADO ($KS_OFF)" ;;
+      off) rm -f "$KS_OFF"; echo "OK: kill switch DESATIVADO" ;;
+      *)   echo "Use: orca-mcp desligar on|off" >&2; exit 2 ;;
+    esac
+    ;;
+  rotacionar-pin)
+    python3 "$SCRIPT" --rotate-pin
+    ;;
+  revogar)
+    python3 "$SCRIPT" --revoke-all
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

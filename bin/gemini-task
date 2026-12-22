@@ -1,0 +1,1479 @@
+#!/usr/bin/env python3
+"""gemini-task: tarefas no Gemini Web (modo Tarefas com @orca, ou Chat) pelo Chrome isolado do perfil Ultra (:9223).
+
+Uso:
+  gemini-task status|doctor
+  gemini-task login
+  gemini-task run --prompt "..." | --brief-file <path> [--bot <handle>] [--out <path>] [--timeout <seg>]
+                  [--cdp <url>] [--modo task|chat] [--modelo auto|hydrogen|neon|carbon] [--esforco baixo|medio|alto]
+                  [--conversa <url>] [--anexo <arquivo>]... [--contexto-file <path>] [--diretorio <path>]
+                  [--manter-aba] [--sem-fallback-local] [--json] [--dry-run]
+  gemini-task logs [N]
+
+No modo Tarefas a mensagem vai inteira no composer, com um rodapé pedindo resultado.md + concluir_tarefa pelo @orca;
+--conversa retoma a mesma conversa (o JSON devolve `conversa_url` para o próximo turno) e --anexo sobe o arquivo
+nativamente. O Gemini Web gruda o último modelo usado; sem --modelo, quem escolhe é o roteador
+(`modelo-para --ferramenta antigravity`) pelo texto; o modo Tarefas não tem nível de esforço. Perfil sem login falha com NEEDS_LOGIN
+(`gemini-task login`). Watchdog sem @orca ou falha sem done.json: quarentena de 15 min no roteador e fallback
+no harness local que ele indicar. Nunca toca o Chrome do dono (:9222).
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import json
+import mimetypes
+import os
+import random
+import re
+import signal
+import string
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(REPO / "lib"), str(REPO / "scripts")]
+import llm  # noqa: E402
+import regra_modelos  # noqa: E402
+
+PRINCIPAL_BIN = llm.PRINCIPAL_BIN
+TASKS_ROOT = Path("/tmp/gemini-bridge/gemini-tasks")
+STATE_ROOT = Path.home() / ".local/state/gemini-tasks"
+RUNS_PATH = STATE_ROOT / "runs.jsonl"
+PACER_PATH = Path("/tmp/gemini-bridge/gemini-task-pacer.json")
+MAX_ATIVOS = int(os.environ.get("GEMINI_TASK_MAX_ACTIVE", "10"))
+NAV_COOLDOWN_NOVA_S = float(os.environ.get("GEMINI_TASK_NAV_COOLDOWN_NOVA_S", "25"))
+NAV_COOLDOWN_CONT_S = float(os.environ.get("GEMINI_TASK_NAV_COOLDOWN_CONT_S", "8"))
+CAPTCHA_COOLDOWN_MIN = int(os.environ.get("GEMINI_TASK_CAPTCHA_COOLDOWN_MIN", "30"))
+WATCHDOG_BOOT_S = float(os.environ.get("GEMINI_TASK_WATCHDOG_BOOT_S", "120"))
+WATCHDOG_COOLDOWN_MIN = 15
+MCP_AUDIT_PATH = Path(os.environ.get("ORCA_MCP_AUDIT_LOG", str(Path.home() / ".local/state/orca-tasks-mcp/audit.jsonl")))
+NODE_BIN = Path.home() / ".local/bin/node"
+if not NODE_BIN.exists():
+    NODE_BIN = Path("node")
+CHROME_BIN = "/opt/google/chrome/chrome"
+CDP_PADRAO = "http://127.0.0.1:9223"
+UNIT = "chrome-gemini-tasks.service"
+PERFIL = Path.home() / ".config/google-chrome-gemini-tasks"
+CONTA = "ultra"  # rótulo do perfil único, devolvido no resultado
+MODELOS = ("auto", "hydrogen", "neon", "carbon")
+ESFORCOS = ("baixo", "medio", "alto")
+POLL_S = 2.0
+ESTAVEL_S = 10.0
+ESTAVEL_TASK_DOM_S = float(os.environ.get("GEMINI_TASK_DOM_STABLE_S", "45"))
+MIN_GERACAO_S = 15.0
+RESULTADO_GRACE_DONE_S = 20.0
+FALLBACK_TIMEOUT_S = 300.0
+MAX_TIMEOUT_PADRAO = float(os.environ.get("GEMINI_TASK_MAX_TIMEOUT", "7200"))
+MAX_TIMEOUT_CARBON = float(os.environ.get("GEMINI_TASK_MAX_TIMEOUT_CARBON", str(int(MAX_TIMEOUT_PADRAO))))
+_sleep = time.sleep
+
+
+def _teto_espera(timeout: float, modelo: str, max_timeout: float = 0.0) -> float:
+    """Teto absoluto de espera enquanto a aba segue ativa (vale para qualquer modelo)."""
+    if max_timeout > 0:
+        return max(timeout, max_timeout)
+    if timeout < 60.0:
+        return timeout
+    return max(timeout, MAX_TIMEOUT_CARBON if modelo == "carbon" else MAX_TIMEOUT_PADRAO)
+
+# Linha `@@etapa {json}` no stderr (com GEMINI_TASK_ETAPAS=1): o gemini-web-bridge usa o `codigo` para avançar a
+# lista de etapas do chat. Códigos: fila, chrome, envio, reenvio, entregue, lido, vivo, permissao, resultado, watchdog, fallback, tardio.
+ETAPA_PREFIXO = "@@etapa "
+
+
+def _etapa(codigo: str, texto: str, **extra: Any) -> None:
+    if os.environ.get("GEMINI_TASK_ETAPAS") == "1":
+        sys.stderr.write(ETAPA_PREFIXO + json.dumps({"codigo": codigo, "texto": texto, **extra}, ensure_ascii=False) + "\n")
+        sys.stderr.flush()
+
+
+def _agora_iso() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _quota(*args: str) -> dict[str, Any]:
+    try:
+        p = subprocess.run([str(PRINCIPAL_BIN), "quota", *args, "--json"], check=False, capture_output=True, text=True,
+                           timeout=15)
+        return json.loads(p.stdout) if p.stdout.strip() else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def _pacer(acao: str, *args: str) -> dict[str, Any]:
+    pacer = Path(os.environ.get("GEMINI_TASK_PACER_PATH") or PACER_PATH)
+    return _quota("pacer", acao, *args, "--slots-dir", str(pacer.parent), "--pacer-file", str(pacer))
+
+
+def _cb_args() -> list[str]:
+    cb = os.environ.get("CODEX_CB_ESTADO")
+    return ["--cb-file", cb] if cb else []
+
+
+def _quarentena() -> dict[str, Any] | None:
+    out = _quota("quarantine", "check", "gemini-task", *_cb_args())
+    return out.get("detalhe") if out.get("em_quarentena") else None
+
+
+def _captcha_em_quarentena() -> dict[str, Any] | None:
+    q = _quarentena()
+    if q and str(q.get("motivo") or "") == "CAPTCHA_BLOCKED":
+        return q
+    return None
+
+
+def _ativar_quarentena_captcha() -> None:
+    _quota("quarantine", "set", "gemini-task", str(CAPTCHA_COOLDOWN_MIN), "--motivo", "CAPTCHA_BLOCKED", *_cb_args())
+
+
+def _limpar_quarentena_captcha() -> None:
+    _quota("quarantine", "clear", "gemini-task", *_cb_args())
+
+
+def _aguardar_cadencia_navegacao(continuar: bool = False) -> float:
+    """Espaçamento curto e separado: abrir chat novo vs mandar mensagem em chat já aberto."""
+    cooldown = NAV_COOLDOWN_CONT_S if continuar else NAV_COOLDOWN_NOVA_S
+    if cooldown <= 0:
+        return 0.0
+    tipo = "cont" if continuar else "nova"
+    marca = TASKS_ROOT / f"last-nav-{tipo}-{CONTA}.ts"
+    esperou = 0.0
+    try:
+        ultimo = float(marca.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        ultimo = 0.0
+    agora = time.time()
+    falta = cooldown - (agora - ultimo)
+    if 0.0 < falta <= cooldown:
+        esperou = falta
+        acao = "mensagem na conversa aberta" if continuar else "abertura de novo chat"
+        _etapa("chrome", f"Cadenciando {acao} no Gemini ({falta:.0f}s).", espera_s=round(falta))
+        _sleep(falta)
+    try:
+        TASKS_ROOT.mkdir(parents=True, exist_ok=True)
+        marca.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+    except OSError:
+        pass
+    return esperou
+
+
+def _rota_fallback(brief: str) -> dict[str, Any]:
+    return llm.rota(brief, "--sessao-interativa", *_cb_args()) or {"disponivel": False}
+
+
+def _http_get_json(url: str, timeout: float = 5.0) -> Any:
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", errors="replace"))
+
+
+def _cdp_ok(cdp: str) -> bool:
+    try:
+        _http_get_json(f"{cdp.rstrip('/')}/json/version", timeout=3.0)
+        return True
+    except Exception:
+        return False
+
+
+def _systemctl(*args: str) -> subprocess.CompletedProcess:
+    uid = os.getuid()
+    env = {**os.environ, "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus", "XDG_RUNTIME_DIR": f"/run/user/{uid}"}
+    return subprocess.run(["systemctl", "--user", *args], check=False, capture_output=True, text=True, timeout=30, env=env)
+
+
+# Driver CDP em Node (WebSocket nativo, sem pacote). Seletores conferidos na UI PT-BR do :9223 em 2026-12-09.
+DRIVER_NODE = r"""
+const [,, cdp, comando, ...resto] = process.argv;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function ws(url) {
+  const w = new WebSocket(url); let id = 0; const pend = {};
+  w.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && pend[m.id]) { pend[m.id](m); delete pend[m.id]; } };
+  const ready = new Promise((r, rej) => { w.onopen = r; w.onerror = rej; });
+  const send = (method, params = {}) => new Promise((r) => {
+    const i = ++id; pend[i] = r;
+    w.send(JSON.stringify({ id: i, method, params }));
+    setTimeout(() => { if (pend[i]) { delete pend[i]; r({ error: "timeout " + method }); } }, 30000);
+  });
+  return { ready, send, close: () => w.close() };
+}
+const base = cdp.replace(/\/$/, "");
+const v = await fetch(base + "/json/version").then((r) => r.json()).catch(() => null);
+if (!v) { console.log(JSON.stringify({ ok: false, erro: "CDP nao responde em " + base })); process.exit(0); }
+
+async function abrirAba(b) {
+  const cr = await b.send("Target.createTarget", { url: "about:blank", background: true, newWindow: false });
+  const tid = cr.result?.targetId;
+  await b.send("Target.activateTarget", { targetId: tid }).catch(() => {});
+  await sleep(400);
+  let p = null;
+  for (let t = 0; t < 4 && !p; t++) {
+    const tab = (await fetch(base + "/json/list").then((r) => r.json())).find((x) => x.id === tid);
+    if (!tab) { await sleep(800); continue; }
+    p = ws(tab.webSocketDebuggerUrl);
+    try { await p.ready; } catch { p = null; }
+  }
+  if (p) {
+    await p.send("Page.enable"); await p.send("Runtime.enable");
+    await p.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  }
+  const ev = async (expr) => (await p.send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true })).result?.result?.value;
+  return { tid, p, ev };
+}
+
+const FN_TEM_CAPTCHA = `((composerPresente, temRespostas) => {
+  const href = String(location.href || "");
+  if (/\\/sorry\\b|\\/(?:captcha|recaptcha|challenge\\/)/i.test(href)) return true;
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const emChat = (el) => !!(el && el.closest && el.closest('model-response, user-query, .response-container, [data-node-type="response"], mat-sidenav, nav'));
+  const bloqueios = [...document.querySelectorAll('iframe[src*="recaptcha/api2/bframe"], iframe[src*="recaptcha/enterprise/bframe"], iframe[src*="arkoselabs"], iframe[src*="funcaptcha"], form#captcha-form')];
+  if (bloqueios.some((el) => vis(el) && !emChat(el))) return true;
+  if (composerPresente || temRespostas) return false;
+  const outrosIframes = [...document.querySelectorAll('iframe[src*="recaptcha"], iframe[src*="captcha"]')];
+  if (outrosIframes.some((el) => vis(el) && !emChat(el) && !el.closest('.grecaptcha-badge') && !/size=invisible/i.test(el.getAttribute('src') || ''))) return true;
+  const raw = (document.body?.innerText || "").slice(0, 4000);
+  return /(?:n[aã]o sou um rob[oô]|i'?m not a robot|verifique.*humano|verify.*human|unusual traffic|tr[aá]fego incomum|recaptcha|arkose|captcha)/i.test(raw);
+})`;
+
+;(async () => {
+
+if (comando === "estado-conta") {
+  const b = ws(v.webSocketDebuggerUrl); await b.ready;
+  let tid = null, estado = { ok: false, erro: "sem target" };
+  try {
+    const aba = await abrirAba(b); tid = aba.tid;
+    if (!aba.p) throw new Error("sem websocket da aba efemera");
+    await aba.p.send("Page.navigate", { url: "https://gemini.google.com/app" });
+    await sleep(8000);
+    estado = { ok: true, ...(await aba.ev(`(() => {
+      const botaoLogin = [...document.querySelectorAll('a, button')].some((el) => /^(fazer login|sign in|entrar)$/i.test((el.innerText || el.getAttribute('aria-label') || '').trim()));
+      const acct = [...document.querySelectorAll('a, button')].find((el) => /Conta do Google|Google Account/i.test(el.getAttribute('aria-label') || ''));
+      const email = (acct ? acct.getAttribute('aria-label') || '' : '').replace(/\\s+/g, ' ').match(/[\\w.+-]+@[\\w.-]+/);
+      const logado = !!acct && !botaoLogin;
+      const composer = !!document.querySelector('rich-textarea, [contenteditable="true"]');
+      return {
+        href: location.href, logado, email: email ? email[0] : null,
+        login: /accounts\\.google\\.com/.test(location.href) || botaoLogin || !logado,
+        captcha: (${FN_TEM_CAPTCHA})(composer, false),
+        composer,
+      };
+    })()`)) };
+    aba.p.close();
+  } catch (e) { estado = { ok: false, erro: String(e) }; }
+  finally { try { await b.send("Target.closeTarget", { targetId: tid }); } catch {} b.close(); }
+  console.log(JSON.stringify(estado));
+  process.exit(0);
+}
+
+if (comando === "run") {
+  const payload = JSON.parse(resto[0]);
+  const { url, prompt } = payload, modo = payload.modo || "task";
+  const modeloPedido = payload.modelo || "", esforcoPedido = payload.esforco || "";
+  const continuar = !!payload.continuar, anexos = payload.anexos || [];
+  const b = ws(v.webSocketDebuggerUrl); await b.ready;
+  const aba = await abrirAba(b);
+  const { tid, p, ev } = aba;
+  const out = { ok: false, targetId: tid, etapas: [] };
+  try {
+    if (!p) throw new Error("sem websocket da aba");
+    await p.send("Page.navigate", { url });
+    // espera o composer (até 30 s) sem acusar NEEDS_LOGIN antes de o Angular hidratar
+    let pronto = false, ultimoSt = null;
+    for (let i = 0; i < 15; i++) {
+      await sleep(2000);
+      const st = ultimoSt = await ev(`(() => {
+        const rawText = document.body?.innerText || "";
+        const botaoLogin = [...document.querySelectorAll('a, button')].some((el) => /^(fazer login|sign in|entrar)$/i.test((el.innerText || el.getAttribute('aria-label') || '').trim()));
+        const composer = !!document.querySelector('rich-textarea .ql-editor, rich-textarea [contenteditable="true"], [contenteditable="true"][role="textbox"]');
+        const temRespostas = document.querySelectorAll('model-response, [data-node-type="response"], .response-container').length > 0;
+        return {
+          loginExplicito: /accounts\\.google\\.com|ServiceLogin/i.test(location.href) || botaoLogin,
+          logado: !!document.querySelector('button.input-area-switch, [aria-label*="Conta do Google"], [aria-label*="Google Account"]'),
+          captcha: (${FN_TEM_CAPTCHA})(composer, temRespostas),
+          composer,
+          bodyLen: rawText.length,
+        };
+      })()`);
+      if (st?.captcha) { out.status = "CAPTCHA_BLOCKED"; out.etapas.push("captcha"); return finish(p, b, tid, out); }
+      if (st?.composer && !st?.loginExplicito) { pronto = true; break; }
+      if (st?.loginExplicito && i >= 2) { out.status = "NEEDS_LOGIN"; out.etapas.push("login"); return finish(p, b, tid, out); }
+    }
+    if (!pronto) {
+      if (ultimoSt?.loginExplicito || ((ultimoSt?.bodyLen || 0) > 40 && !ultimoSt?.logado)) out.status = "NEEDS_LOGIN";
+      else if ((ultimoSt?.bodyLen || 0) === 0) out.status = "RENDERER_TRAVADO";
+      else out.status = "SEM_COMPOSER";
+      out.etapas.push("sem composer: " + out.status);
+      return finish(p, b, tid, out);
+    }
+    out.etapas.push("composer ok");
+
+    // A barra Chat/Tarefas e o seletor de modelo aparecem 0,7-1,5 s depois do composer (mais com o Gemini lento).
+    const esperar = async (expr, maxMs) => {
+      const t0 = Date.now();
+      while (Date.now() - t0 < maxMs) {
+        if (await ev(expr)) return Date.now() - t0;
+        await sleep(300);
+      }
+      return -1;
+    };
+    const contarRespostas = `(document.querySelectorAll('model-response').length || document.querySelectorAll('[data-node-type="response"], .response-container').length)`;
+    if (continuar) {
+      // Conversa existente: não tem a barra Chat/Tarefas (o modo é o da conversa). Perdida = redirecionou ou não
+      // mostrou as respostas anteriores; o Python abre uma conversa nova com o histórico.
+      const idConversa = (String(url).match(/\/app\/([0-9a-f]{8,})/) || [])[1] || "";
+      const msResp = await esperar(contarRespostas + " > 0", 20000);
+      const href = String(await ev("location.href") || "");
+      if (!idConversa || !href.includes("/app/" + idConversa) || msResp < 0) {
+        out.status = "CONVERSA_PERDIDA";
+        out.erro = "abriu " + href.slice(0, 120) + (msResp < 0 ? " sem as respostas anteriores" : "");
+        return finish(p, b, tid, out);
+      }
+      out.etapas.push("conversa retomada " + idConversa + " (respostas em " + msResp + "ms)");
+      out.modo_ativado = modo;
+    } else {
+    const segmento = modo === "task" ? "tarefas|tasks" : "chat";
+    const temSegmento = `[...document.querySelectorAll('button.gem-segmented-button-action')].some((x) => /^(${segmento})$/i.test((x.innerText || '').trim()))`;
+    const msSegmento = await esperar(temSegmento, 15000);
+    out.etapas.push("barra: " + (msSegmento >= 0 ? "segmento em " + msSegmento + "ms" : "sem segmento apos 15s"));
+    // Segmento ativo = aria-pressed true; o Angular às vezes ignora o primeiro clique sintético.
+    const ativou = await ev(`(async () => {
+      const achar = () => [...document.querySelectorAll('button.gem-segmented-button-action')].find((x) => /^(${segmento})$/i.test((x.innerText || '').trim()));
+      let alvo = achar();
+      if (!alvo) return "sem-segmento";
+      for (let i = 0; i < 2 && alvo && alvo.getAttribute('aria-pressed') !== 'true'; i++) {
+        alvo.click(); await new Promise((r) => setTimeout(r, 2000)); alvo = achar();
+      }
+      return alvo && alvo.getAttribute('aria-pressed') === 'true' ? "ativado" : "clicou-sem-ativar:pressed=" + String(alvo && alvo.getAttribute('aria-pressed'));
+    })()`);
+    out.etapas.push("modo-" + modo + ": " + String(ativou).slice(0, 300));
+    if (ativou === "ativado") out.modo_ativado = modo;
+    else if (modo === "task") {
+      // Nunca enviar pedido de Task no modo Chat: lá o Gemini não tem o @orca.
+      out.status = "SEM_MODO_TASK";
+      out.erro = "modo Tarefas nao ativou: " + String(ativou).slice(0, 120);
+      return finish(p, b, tid, out);
+    }
+    }
+
+    // Modelo e nível de raciocínio: button[data-test-id="bard-mode-menu-button"] abre o menu; itens
+    // gem-menu-item[role="menuitemradio"] ("Auto", "4 Hydrogen", "4 Neon", "4 Carbon"; esforço Baixo/Médio/Alto).
+    if (modeloPedido || esforcoPedido) {
+      if (await esperar(`!!document.querySelector('button[data-test-id="bard-mode-menu-button"]')`, 10000) < 0) {
+        out.etapas.push("barra: sem seletor de modelo apos 10s");
+      }
+      const sel = await ev(`(async () => {
+        const sleep2 = (ms) => new Promise((r) => setTimeout(r, ms));
+        const modelo = ${JSON.stringify(modeloPedido)};
+        const esforco = ${JSON.stringify(esforcoPedido)};
+        const btn = document.querySelector('button[data-test-id="bard-mode-menu-button"]');
+        if (!btn) return { erro: "sem-bard-mode-menu-button" };
+        const abrir = async () => { if (btn.getAttribute('aria-expanded') !== 'true') { btn.click(); await sleep2(1800); } };
+        const itens = () => [...document.querySelectorAll('gem-menu-item[role="menuitemradio"]')];
+        const rotuloModelo = (t) => { const m = (t || '').match(/\\b(auto|hydrogen|neon|carbon)\\b/i); return m ? m[1].toLowerCase() : ''; };
+        const rotuloEsforco = (t) => { const m = (t || '').trim().match(/^(baixo|m[eé]dio|alto|low|medium|high)\\b/i); if (!m) return ''; const v = m[1].toLowerCase(); return v === 'low' ? 'baixo' : v === 'medium' ? 'medio' : v === 'high' ? 'alto' : (v.startsWith('m') ? 'medio' : v); };
+        const res = {};
+        if (modelo) {
+          await abrir();
+          const item = itens().find((x) => x.getAttribute('data-test-id') && rotuloModelo(x.innerText) === modelo) || itens().find((x) => rotuloModelo(x.innerText) === modelo);
+          if (!item) return { erro: "sem-item-modelo:" + modelo };
+          if (item.getAttribute('aria-checked') !== 'true') { item.click(); await sleep2(1800); }
+          res.modelo_ativado = modelo;
+        }
+        if (esforco) {
+          await abrir();
+          let alvoE = itens().find((x) => !x.getAttribute('data-test-id') && rotuloEsforco(x.innerText) === esforco);
+          if (!alvoE) {
+            const trig = document.querySelector('gem-menu-item[value="thinking_level"]');
+            if (trig) { try { trig.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); } catch {} try { trig.click(); } catch {} await sleep2(1500); }
+            alvoE = itens().find((x) => rotuloEsforco(x.innerText) === esforco);
+          }
+          if (!alvoE) return { erro: "sem-item-esforco:" + esforco, parcial: res };
+          if (alvoE.getAttribute('aria-checked') !== 'true') { alvoE.click(); await sleep2(1800); }
+          res.esforco_ativado = esforco;
+        }
+        res.btn_final = (document.querySelector('button[data-test-id="bard-mode-menu-button"]')?.getAttribute('aria-label') || '');
+        return res;
+      })()`);
+      out.etapas.push("modelo-esforco: " + JSON.stringify(sel).slice(0, 400));
+      if (sel?.modelo_ativado) out.modelo_ativado = sel.modelo_ativado;
+      if (sel?.esforco_ativado) out.esforco_ativado = sel.esforco_ativado;
+      if (sel?.erro) out.erro_modelo_esforco = sel.erro;
+    }
+
+    // Anexos nativos: DOM.setFileInputFiles nos <input type=file> escondidos do composer (imagem/vídeo num,
+    // documentos no outro). Cada lote re-consulta o DOM porque o Angular recria os inputs depois de um upload.
+    if (anexos.length) {
+      await p.send("DOM.enable");
+      const campos = async () => {
+        const doc = await p.send("DOM.getDocument", { depth: 0 });
+        const raiz = doc.result?.root?.nodeId;
+        const q = raiz ? await p.send("DOM.querySelectorAll", { nodeId: raiz, selector: 'input[type="file"]' }) : null;
+        const lista = [];
+        for (const nodeId of q?.result?.nodeIds || []) {
+          const at = (await p.send("DOM.getAttributes", { nodeId })).result?.attributes || [];
+          const attrs = {};
+          for (let i = 0; i + 1 < at.length; i += 2) attrs[at[i]] = at[i + 1];
+          lista.push({ nodeId, accept: attrs.accept || "", classe: attrs.class || "", multiple: "multiple" in attrs });
+        }
+        const midia = lista.find((c) => /image\//.test(c.accept));
+        const docs = lista.filter((c) => c !== midia && /\.pdf/i.test(c.accept));
+        return { midia, doc: docs.find((c) => /ng-star-inserted/.test(c.classe)) || docs[0] };
+      };
+      for (const tipo of ["midia", "doc"]) {
+        const arquivos = anexos.filter((a) => (tipo === "midia") === !!a.midia).map((a) => a.path);
+        if (!arquivos.length) continue;
+        const primeiro = (await campos())[tipo];
+        const lotes = primeiro?.multiple ? [arquivos] : arquivos.map((x) => [x]);
+        for (const files of lotes) {
+          const campo = (await campos())[tipo];
+          const r = campo ? await p.send("DOM.setFileInputFiles", { files, nodeId: campo.nodeId }) : { error: "sem campo de upload" };
+          if (r.error) {
+            out.status = "ANEXO_FALHOU";
+            out.erro = "upload de " + files.join(", ") + ": " + JSON.stringify(r.error).slice(0, 200);
+            return finish(p, b, tid, out);
+          }
+          await sleep(600);
+        }
+      }
+      // Prévia (uploader-file-preview) por anexo; enquanto sobe, há .gem-attachment-loading-container.
+      const t0 = Date.now();
+      let st = null;
+      while (Date.now() - t0 < 240000) {
+        st = await ev(`(() => ({
+          chips: document.querySelectorAll('uploader-file-preview').length,
+          subindo: document.querySelectorAll('.gem-attachment-loading-container, .gem-attachment-content.loading').length,
+        }))()`);
+        if (st && st.chips >= anexos.length && st.subindo === 0) break;
+        if (st && st.chips === 0 && Date.now() - t0 > 15000) break;
+        await sleep(500);
+      }
+      out.etapas.push("anexos: " + JSON.stringify(st) + " em " + (Date.now() - t0) + "ms");
+      if (!st || st.chips < anexos.length || st.subindo > 0) {
+        out.status = "ANEXO_FALHOU";
+        out.erro = "anexos nao subiram: " + JSON.stringify(st);
+        return finish(p, b, tid, out);
+      }
+      out.anexos_enviados = anexos.length;
+    }
+
+    out.respostas_antes = await ev(contarRespostas);
+    const editor = `document.querySelector('rich-textarea .ql-editor, [contenteditable="true"][role="textbox"]')`;
+    out.etapas.push("editor: " + String(await ev(`(() => {
+      const ed = ${editor};
+      if (!ed) return "sem-editor";
+      ed.focus(); document.execCommand('selectAll', false, null); document.execCommand('insertText', false, "");
+      return "focado";
+    })()`)));
+    await p.send("Input.insertText", { text: prompt });
+    await sleep(600);
+    out.etapas.push("digitado_chars=" + String(await ev(`(() => { const ed = ${editor}; return ed ? (ed.innerText || '').length : -1; })()`)));
+    // Botão Enviar pelo aria-label EXATO: a sidebar tem itens cujo aria contém "send" (session_id) e "parar";
+    // regex frouxo clicava neles e nunca enviava. Gerando (botão virou "Parar resposta"): não clica em nada.
+    // O Gemini às vezes ignora o clique em silêncio (vídeo anexado no modo Tarefas, por exemplo): só conta como
+    // enviado quando aparece o pedido novo na conversa ou o "Parar resposta"; senão tenta de novo e devolve NAO_ENVIOU.
+    const pedidosAntes = Number(await ev(`document.querySelectorAll('user-query').length`)) || 0;
+    const foiEnviado = `document.querySelectorAll('user-query').length > ${pedidosAntes} || [...document.querySelectorAll('button')].some((el) => /^(parar resposta|stop response|stop generating)$/i.test((el.getAttribute('aria-label') || '').trim()))`;
+    let enviado = false;
+    for (let t = 0; t < 3 && !enviado; t++) {
+      const enviou = await ev(`(() => {
+        const rotulo = (el) => (el.getAttribute('aria-label') || '').trim();
+        const botoes = [...document.querySelectorAll('button')];
+        if (botoes.some((el) => /^(parar resposta|stop response|stop generating)$/i.test(rotulo(el)))) return "ja-gerando";
+        const btn = botoes.find((el) => /^(enviar mensagem|send message|send)$/i.test(rotulo(el)));
+        if (!btn) return "sem-botao-enviar";
+        btn.click();
+        return "botao:" + rotulo(btn);
+      })()`);
+      out.etapas.push("envio: " + String(enviou).slice(0, 200));
+      if (String(enviou).startsWith("sem-")) {
+        for (const type of ["keyDown", "keyUp"]) {
+          await p.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: type === "keyDown" ? "\r" : undefined, unmodifiedText: type === "keyDown" ? "\r" : undefined });
+        }
+        out.etapas.push("envio: Enter");
+      }
+      // Vídeo anexado abre o modal "Lembrete sobre a criação de vídeos" (direitos sobre o conteúdo enviado);
+      // o envio fica parado nele. Quem anexou o vídeo foi o dono no Orca: confirma e registra na etapa.
+      const modalVideo = `[...document.querySelectorAll('mat-dialog-container, [role="dialog"]')].find((x) => /cria[cç][aã]o de v[ií]deos|video creation/i.test(x.innerText || ''))`;
+      if ((await esperar(`(${foiEnviado}) || !!${modalVideo}`, 8000)) >= 0 && await ev(`!!${modalVideo}`)) {
+        const aceite = await ev(`(() => { const d = ${modalVideo}; const b = d && [...d.querySelectorAll('button')].find((x) => /^(concordo|i agree|agree)$/i.test((x.innerText || '').trim())); if (!b) return "sem-botao"; b.click(); return "concordo"; })()`);
+        out.etapas.push("aviso de vídeo do Gemini: " + aceite);
+      }
+      enviado = (await esperar(foiEnviado, 8000)) >= 0;
+      if (!enviado) out.etapas.push("envio: o Gemini não aceitou o clique " + (t + 1));
+    }
+    if (!enviado) {
+      const avisos = await ev(`[...document.querySelectorAll('mat-snack-bar-container, simple-snack-bar, [role="alert"]')].map((x) => (x.innerText || '').trim()).filter(Boolean).slice(0, 3)`);
+      out.status = "NAO_ENVIOU";
+      out.erro = "o Gemini não aceitou o envio" + (anexos.length ? " com " + anexos.length + " anexo(s)" : "")
+        + (Array.isArray(avisos) && avisos.length ? ": " + avisos.join(" | ") : "");
+      return finish(p, b, tid, out);
+    }
+    await sleep(1500);
+    // Conversa nova ganha /app/<id> logo depois do envio; é o endereço que o próximo turno reabre.
+    for (let i = 0; i < 20 && !out.conversa_url; i++) {
+      const m = String(await ev("location.href") || "").match(/^https:\/\/gemini\.google\.com\/app\/[0-9a-f]{8,}/);
+      if (m) out.conversa_url = m[0];
+      else await sleep(750);
+    }
+    out.ok = true; out.status = "enviado";
+    return finish(p, b, tid, out, true);  // a aba fica aberta para o poll; o Python fecha com "fechar"
+  } catch (e) {
+    out.status = "ERRO"; out.erro = String(e);
+    return finish(p, b, tid, out);
+  }
+}
+
+if (comando === "poll") {
+  const alvo = JSON.parse(resto[0]);
+  const tab = (await fetch(base + "/json/list").then((r) => r.json()).catch(() => [])).find((x) => x.id === alvo.targetId);
+  if (!tab) { console.log(JSON.stringify({ ok: false, status: "ABA_FECHADA" })); process.exit(0); }
+  const p = ws(tab.webSocketDebuggerUrl);
+  try {
+    await p.ready;
+    await p.send("Runtime.enable");
+    // Permissão (MCP "Permitir que o Gemini use..." ou ação/comando "Executar comando" / "Revisar riscos"):
+    // prioriza "Sempre permitir" (expandindo o card recolhido), depois "Permitir uma vez", e por fim "Permitir"/"Allow"
+    // dentro de card de confirmação (com botão de negar ou aviso de revisão/entrada pendente). Nunca "Não permitir".
+    const st = (await p.send("Runtime.evaluate", { expression: `(async () => {
+      const normTxt = (el) => ((el.innerText || el.textContent || el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim();
+      const visivel = (el) => {
+        if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const ehNegar = (s) => /\\b(n[aã]o permitir|nunca permitir|don'?t allow|never allow|negar|deny|cancelar|cancel)\\b/i.test(s);
+      const ehBotao = (re) => (el) => { const s = normTxt(el); return s.length > 0 && s.length <= 48 && !ehNegar(s) && re.test(s); };
+      const ehSempre = ehBotao(/^(sempre permitir|permitir sempre|always allow)$/i);
+      const ehUmaVez = ehBotao(/^(permitir uma vez|allow once)$/i);
+      const ehSimples = ehBotao(/^(permitir|allow)$/i);
+      const ehBotaoNegar = (el) => { const s = normTxt(el); return s.length > 0 && s.length <= 48 && /^(n[aã]o permitir|don'?t allow|negar|deny)$/i.test(s); };
+      const listar = () => [...document.querySelectorAll('button, [role="button"], [role="menuitem"], [role="option"]')].filter(visivel);
+      const ultimoEl = (arr) => (arr.length ? arr[arr.length - 1] : null);
+      const emContextoConfirmacao = (el, botoes) => {
+        const ctx = el.closest('model-response, [data-node-type="response"], .response-container, [role="dialog"], mat-dialog-container')
+          || el.parentElement?.parentElement?.parentElement || el.parentElement?.parentElement;
+        const txt = (ctx?.innerText || '');
+        if (/revisar riscos|revise a[cç][oõ]es|potentially unsafe|aguardando sua entrada|waiting for your input|executar comando|run command|permitir que o gemini|allow gemini|compartilhe informa[cç][oõ]es|share information|orca tasks mcp/i.test(txt)) return true;
+        return botoes.some((b) => b !== el && ehBotaoNegar(b) && (ctx ? ctx.contains(b) : b.parentElement?.parentElement === el.parentElement?.parentElement));
+      };
+      let botoes = listar();
+      let candSempre = ultimoEl(botoes.filter(ehSempre));
+      let candUmaVez = ultimoEl(botoes.filter(ehUmaVez));
+      let candSimples = ultimoEl(botoes.filter((el) => ehSimples(el) && emContextoConfirmacao(el, botoes)));
+      if (candUmaVez && !candSempre) {
+        const hdr = [...document.querySelectorAll('button[aria-expanded="false"], [role="button"][aria-expanded="false"]')].filter(visivel)
+          .find((x) => /permitir que o gemini|allow gemini|orca tasks mcp/i.test(normTxt(x) + ' ' + (x.parentElement?.innerText || '')));
+        if (hdr) { hdr.click(); await new Promise((r) => setTimeout(r, 300)); botoes = listar(); candSempre = ultimoEl(botoes.filter(ehSempre)); }
+      }
+      const btn = candSempre || candUmaVez || candSimples;
+      let permissao_clicada = null;
+      if (btn) {
+        try { btn.scrollIntoView({ block: "center", inline: "nearest" }); } catch {}
+        btn.click();
+        permissao_clicada = "clicado:" + normTxt(btn);
+        await new Promise((r) => setTimeout(r, 400));
+        if (visivel(btn)) {
+          try {
+            for (const ev of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+              btn.dispatchEvent(new MouseEvent(ev, { bubbles: true, cancelable: true, view: window }));
+            }
+          } catch {}
+        }
+        await new Promise((r) => setTimeout(r, 1400));
+      }
+      const t = document.body?.innerText || "";
+      const aria = [...document.querySelectorAll('button')].map((x) => (x.getAttribute('aria-label') || '').trim());
+      const nosResp = [...document.querySelectorAll('model-response')];
+      const blocosResp = nosResp.length ? nosResp : [...document.querySelectorAll('[data-node-type="response"], .response-container')];
+      const respostas = blocosResp.map((x) => (x.innerText || "").trim()).filter(Boolean);
+      const ultimoNo = blocosResp.length ? blocosResp[blocosResp.length - 1] : null;
+      const ultimaResp = respostas.length ? respostas[respostas.length - 1] : "";
+      const subRow = ultimoNo ? ultimoNo.querySelector('remy-subagents-status-row') : null;
+      const subTxt = subRow ? (subRow.innerText || subRow.textContent || "").replace(/\\s+/g, ' ').trim() : "";
+      const subIcon = subRow ? (subRow.querySelector('gem-icon')?.getAttribute('fonticonname') || subRow.querySelector('mat-icon')?.getAttribute('fonticon') || '') : "";
+      const subTerminal = /^(check_circle|error|cancel|warning)$/i.test(subIcon) || /conclu[ií]d|complet|done|falh|fail|erro|cancel/i.test(subTxt);
+      const subagentesAtivos = !!subRow && !subTerminal;
+      const temSubagentesNaUltima = !!subRow;
+      const pillEl = document.querySelector('remy-plan-pill, button.remy-plan-pill');
+      const pillTxt = pillEl ? (pillEl.innerText || pillEl.textContent || "").replace(/\\s+/g, ' ').trim() : "";
+      const planoAtivo = !!pillTxt && !/^(conclu[ií]d[oa]?|completed?|done|cancelad[oa]?|cancelled|canceled|erro|error|failed|falhou|parado|stopped|interrompido|interrupted|pausado|paused)$/i.test(pillTxt);
+      const aguardandoEntrada = /(?:aguardando sua entrada|waiting for your input)/i.test(ultimaResp.slice(-400))
+        || (!btn && /(?:aguardando sua entrada|waiting for your input)/i.test(t.slice(-600))
+            && /(?:revisar riscos|revise a[cç][oõ]es|potentially unsafe|permitir que o gemini|allow gemini)/i.test(t.slice(-4000)));
+      const composer = !!document.querySelector('rich-textarea .ql-editor, rich-textarea [contenteditable="true"], [contenteditable="true"][role="textbox"]');
+      const totalRespostas = blocosResp.length;
+      return {
+        gerando: aria.some((a) => /^(parar resposta|stop response|stop generating)$/i.test(a)),
+        subagentes_ativos: subagentesAtivos,
+        subagentes_despacho: temSubagentesNaUltima,
+        plano_ativo: planoAtivo,
+        plano_texto: pillTxt,
+        limite: /limite.*atingido|limite.*alcancado|atingiu.*limite|limit reached|usage limit|quota.*exceeded/i.test(t),
+        captcha: (${FN_TEM_CAPTCHA})(composer, totalRespostas > 0),
+        ultima: ultimaResp.length > 24000 ? ultimaResp.slice(-24000) : ultimaResp,
+        respostas: totalRespostas,
+        url: location.href, permissao_mcp: !!btn || aguardandoEntrada, permissao_clicada,
+      };
+    })()`, returnByValue: true, awaitPromise: true })).result?.result?.value;
+    console.log(JSON.stringify({ ok: true, ...st }));
+  } catch (e) { console.log(JSON.stringify({ ok: false, erro: String(e) })); }
+  p.close();
+  process.exit(0);
+}
+
+if (comando === "fechar") {
+  const tid = resto[0];
+  const r = await fetch(base + "/json/close/" + tid).catch(() => null);
+  if (!(r && r.ok)) {
+    const b = ws(v.webSocketDebuggerUrl);
+    try { await b.ready; await b.send("Target.closeTarget", { targetId: tid }); } catch {}
+    finally { try { b.close(); } catch {} }
+  }
+  console.log(JSON.stringify({ ok: true }));
+  process.exit(0);
+}
+
+function finish(p, b, tid, out, manterAba = false) {
+  try { p && p.close(); } catch {}
+  if (manterAba) { console.log(JSON.stringify(out)); b.close(); return out; }
+  b.send("Target.closeTarget", { targetId: tid }).catch(() => {}).finally(() => { console.log(JSON.stringify(out)); b.close(); });
+  return out;
+}
+
+})().catch((e) => { console.log(JSON.stringify({ ok: false, erro: String(e) })); });
+"""
+
+
+def _node_driver(cdp: str, *args: str, timeout: float = 120.0) -> dict[str, Any]:
+    """Roda o driver Node e devolve a última linha JSON da saída."""
+    with tempfile.TemporaryDirectory(prefix="gemini-task-") as td:
+        drv = Path(td) / "driver.mjs"
+        drv.write_text(DRIVER_NODE, encoding="utf-8")
+        try:
+            r = subprocess.run([str(NODE_BIN), str(drv), cdp, *args], check=False, capture_output=True, text=True,
+                               timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "erro": "driver Node excedeu o timeout"}
+        except OSError as e:
+            return {"ok": False, "erro": str(e)}
+    for linha in reversed((r.stdout or "").strip().splitlines()):
+        with contextlib.suppress(ValueError):
+            return json.loads(linha)
+    return {"ok": False, "erro": f"driver sem saída válida (rc={r.returncode})"}
+
+
+@contextlib.contextmanager
+def _lock_cdp(etapa: bool = False):
+    """Uma aba por vez digita no Chrome do Gemini; a espera pela resposta corre em paralelo."""
+    TASKS_ROOT.mkdir(parents=True, exist_ok=True)
+    with (TASKS_ROOT / f"lock-cdp-{CONTA}.lock").open("w") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if etapa:
+                _etapa("chrome", "Aguardando a vez no Chrome do Gemini (outra tarefa está digitando).")
+            fcntl.flock(lf, fcntl.LOCK_EX)
+        yield
+
+
+LIMITE_DIGITAR = 24000  # acima disso o texto vai para o brief.md e o Gemini lê pelo @orca
+
+
+def montar_mensagem(task_id: str, texto: str, *, bot: str | None = None, nova: bool = True,
+                    contexto: bool = False, diretorio: str = "") -> tuple[str, bool]:
+    """Mensagem do turno no modo Tarefas: o texto do usuário inteiro + rodapé para devolver a resposta.
+
+    Devolve (mensagem, ponteiro); ponteiro=True quando o texto é longo demais e ficou só no brief.md.
+    Conversa nova recebe o diretório do Orca e, se houver histórico, o caminho do contexto.md.
+    """
+    pasta = f"{TASKS_ROOT}/{task_id}"
+    corpo = texto.strip()
+    ponteiro = len(corpo) > LIMITE_DIGITAR
+    if ponteiro:
+        corpo = f"(Mensagem longa: o texto completo está em {pasta}/brief.md; leia com @orca ler_arquivo e atenda.)"
+    avisos = []
+    if nova and diretorio:
+        avisos.append(f"Diretório de trabalho no Orca: {diretorio}.")
+    if nova and contexto:
+        avisos.append(f"Esta conversa continua um chat do Orca: antes de responder, leia o histórico em {pasta}/contexto.md "
+                      "com @orca ler_arquivo.")
+    if bot:
+        avisos.append(f"Perfil mcpfs preferido: {bot}.")
+    avisos.append(f"Ao terminar, grave a resposta final completa em {pasta}/resultado.md (@orca escrever_arquivo) e chame "
+                  f"@orca concluir_tarefa(task_id=\"{task_id}\", status=\"ok\", resumo=\"<resumo curto>\", "
+                  f"resultado_path=\"{pasta}/resultado.md\").")
+    return f"{corpo}\n\n---\n[Orca · turno {task_id}] " + " ".join(avisos), ponteiro
+
+
+def montar_brief(brief_texto: str, bot: str | None = None) -> str:
+    cab = "# Brief da tarefa Gemini Web\n\n" + (f"Perfil mcpfs preferido: `{bot}`.\n\n" if bot else "")
+    return cab + brief_texto.strip() + "\n"
+
+
+def _norm_esforco(esforco: str) -> str:
+    v = str(esforco or "").strip().lower()
+    return {"médio": "medio", "low": "baixo", "medium": "medio", "high": "alto"}.get(v, v)
+
+
+def _modelo_e_esforco(brief: str, modelo: str, esforco: str, com_esforco: bool = True) -> tuple[str, str]:
+    """Completa o que faltar com a rota do roteador para o Antigravity (gemini-4-<modelo>, effort low|medium|high).
+
+    `com_esforco=False` (modo Tarefas, que só tem Hydrogen/Neon/Carbon) não pede nível de raciocínio.
+    """
+    if modelo and (esforco or not com_esforco):
+        return modelo, esforco
+    r = llm.rota(brief, "--ferramenta", "antigravity", "--sem-cota", "--sem-decisions")
+    # O Antigravity também roda Claude, que o Gemini Web não tem: vale o primeiro Gemini da lista.
+    opcoes = ((regra_modelos.familia(str(c.get("model") or "")), str(c.get("effort") or "")) for c in r.get("candidatos") or [r])
+    sugerido, nivel = next((o for o in opcoes if o[0] in MODELOS), ("", ""))
+    return modelo or sugerido, esforco or (_norm_esforco(nivel) if com_esforco else "")
+
+
+def _limpar_resposta_chat(texto: str) -> str:
+    return re.sub(r"^\s*O Gemini disse\s*\n?", "", str(texto or "")).strip()
+
+
+def _limpar_resposta_dom(texto: str) -> str:
+    """Resposta do modo Tarefas lida do DOM: tira o resumo do raciocínio e os cards de ferramenta (tudo antes do
+    último "O Gemini disse") e o "Concluído" do fim."""
+    resto = re.split(r"(?m)^[ \t]*O Gemini disse[ \t]*$", str(texto or ""))[-1]
+    return re.sub(r"\n[ \t]*Concluído[ \t]*$", "", resto.rstrip()).strip()
+
+
+def _registrar_run(registro: dict[str, Any]) -> None:
+    RUNS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with RUNS_PATH.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"em": _agora_iso(), **registro}, ensure_ascii=False) + "\n")
+
+
+def _estado_login() -> dict[str, Any]:
+    with _lock_cdp():
+        st = _node_driver(CDP_PADRAO, "estado-conta", timeout=60)
+    st["logado"] = bool(st.get("logado")) and not st.get("login") and not st.get("captcha")
+    return st
+
+
+def cmd_doctor() -> dict[str, Any]:
+    checks: dict[str, Any] = {}
+    cdp_ok = _cdp_ok(CDP_PADRAO)
+    checks["chrome-gemini-tasks :9223"] = {"ok": cdp_ok, "servico": _systemctl("is-active", UNIT).stdout.strip() == "active"}
+    for nome, url in (("orca-tasks-mcp :8798", "http://127.0.0.1:8798/orca-mcp/health"),
+                      ("gemini-web-bridge :8799", "http://127.0.0.1:8799/health")):
+        try:
+            checks[nome] = {"ok": True, "detalhe": _http_get_json(url, timeout=3.0)}
+        except Exception as e:
+            checks[nome] = {"ok": False, "detalhe": str(e)}
+    checks["perfil"] = _estado_login() if cdp_ok else {"ok": False, "logado": False, "erro": "CDP indisponivel"}
+    checks["acao"] = "perfil logado e pronto." if checks["perfil"]["logado"] else \
+        "Perfil sem login: rode `bin/gemini-task login` no terminal (janela no DISPLAY=:0)."
+    checks["pacer"] = _pacer("status", "--max-active", str(MAX_ATIVOS))
+    checks["quarentena"] = _quarentena()
+    return checks
+
+
+def cmd_login() -> int:
+    """Login humano: para o serviço, abre o perfil isolado no DISPLAY=:0 e, ao fechar o Chrome, religa o serviço no :98."""
+    print(f"gemini-task login: parando {UNIT}; faça login na janela aberta no DISPLAY=:0 e feche o Chrome ao terminar.")
+    _systemctl("stop", UNIT)
+    PERFIL.mkdir(mode=0o700, parents=True, exist_ok=True)
+    proc = subprocess.Popen([CHROME_BIN, f"--user-data-dir={PERFIL}", "--password-store=gnome-libsecret", "--no-first-run",
+                             "--no-default-browser-check", "https://gemini.google.com/app"],
+                            env={**os.environ, "DISPLAY": ":0"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+    _systemctl("start", UNIT)
+    _limpar_quarentena_captcha()
+    print(f"gemini-task login: {UNIT} religado no DISPLAY=:98 (quarentena limpa).")
+    return 0
+
+
+_MARCAS_PERMISSAO_DOM = (
+    "Permitir que o Gemini use",
+    "Permitir que o Gemini compartilhe",
+    "Permitir que o Gemini",
+    "Allow Gemini to use",
+    "Allow Gemini to share",
+    "Allow Gemini to",
+    "Aguardando sua entrada",
+    "Waiting for your input",
+    "Revise ações e informações que você possa considerar sensíveis",
+    "Revisar riscos",
+    "This action has been flagged as potentially unsafe",
+)
+
+_RE_PROGRESSO_DOM = re.compile(
+    r"^(?:racioc[ií]nio conclu[ií]do|mostrando racioc[ií]nio|pensamento em andamento|"
+    r"pensando|show thinking|thinking|conclu[ií]do|orca tasks mcp|"
+    r"aguardando sua entrada|waiting for your input)[.…\s>]*$",
+    re.I,
+)
+
+
+def _parece_progresso_dom(texto_limpo: str) -> bool:
+    """Detecta cabeçalho de raciocínio/status do modo Tarefas sem resposta final real."""
+    s = str(texto_limpo or "").strip()
+    if not s:
+        return True
+    return bool(_RE_PROGRESSO_DOM.fullmatch(s))
+
+
+def _parece_aguardando_permissao(texto: str) -> bool:
+    """Detecta card de confirmação/permissão ainda aberto no fim da resposta do DOM."""
+    bruto = str(texto or "")
+    limpo = _limpar_resposta_dom(bruto)
+    # Se há texto após o último "O Gemini disse", analisa essa cauda (ignora cards antigos já aprovados);
+    # se está vazio (pausa entre etapas/montagem do card), inspeciona a cauda bruta.
+    cauda = (limpo if limpo else bruto)[-4000:]
+    if not cauda:
+        return False
+    if re.search(r"(?:aguardando sua entrada|waiting for your input)", cauda[-400:], re.I):
+        return True
+    return any(m in cauda for m in (
+        "Permitir que o Gemini",
+        "Allow Gemini to",
+        "Revise ações e informações que você possa considerar sensíveis",
+        "Revisar riscos",
+        "This action has been flagged as potentially unsafe",
+    )) and bool(re.search(r"\b(?:n[aã]o permitir|don'?t allow|sempre permitir|permitir uma vez|permitir|allow)\b", cauda, re.I))
+
+
+def _resultado_e_real(path: Path) -> bool:
+    """resultado.md gravado pelo Gemini via @orca (não dump do DOM com o diálogo de permissão)."""
+    try:
+        txt = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(txt.strip()) and not any(m in txt for m in (*_MARCAS_PERMISSAO_DOM, "O Gemini disse"))
+
+
+def _esperar_conclusao_chat(cdp: str, target_id: str, timeout: float) -> dict[str, Any]:
+    """Modo Chat: termina quando `Parar resposta` some e o texto fica estável por ESTAVEL_S (mínimo MIN_GERACAO_S).
+    Sem texto e sem gerar = pensando antes de escrever; não conta como estável."""
+    inicio = time.time()
+    ultimo, estavel_desde = "", time.time()
+    while time.time() - inicio < timeout:
+        st = _node_driver(cdp, "poll", json.dumps({"targetId": target_id}), timeout=40)
+        texto = _limpar_resposta_chat(st.get("ultima") or "")
+        if st.get("status") == "ABA_FECHADA":
+            return {"status": "ABA_FECHADA", "fonte": "dom", "texto": ultimo}
+        if st.get("captcha"):
+            return {"status": "CAPTCHA_BLOCKED", "fonte": "dom", "texto": ""}
+        if st.get("limite"):
+            return {"status": "LIMITE_COTA", "fonte": "dom", "texto": texto}
+        if st.get("permissao_mcp") or st.get("permissao_clicada"):
+            estavel_desde = time.time()
+            time.sleep(POLL_S)
+            continue
+        if texto != ultimo or not texto:
+            ultimo, estavel_desde = texto, time.time()
+        elif (not st.get("gerando") and not _parece_aguardando_permissao(texto)
+              and time.time() - inicio >= MIN_GERACAO_S and time.time() - estavel_desde >= ESTAVEL_S):
+            return {"status": "ok", "resumo": "concluido no modo Chat (DOM estavel, sem Parar resposta)", "texto": texto,
+                    "fonte": "dom_chat"}
+        time.sleep(POLL_S)
+    return {"status": "TIMEOUT", "fonte": "loop_chat", "texto": ultimo}
+
+
+_MCP_HEARTBEAT_EVENTS = frozenset({
+    "tool_call", "shell_exec", "file_write", "file_edit", "file_delete", "file_move",
+    "orca_worktree_create", "orca_terminal_send", "orca_agent_send", "gh_pr_create",
+})
+
+
+def _mcp_teve_batimento(audit_path: Path, desde_ts: float, task_id: str) -> bool:
+    """O audit do orca-tasks-mcp registrou evento desta task (task_id ou caminho com o task_id) desde `desde_ts`."""
+    try:
+        with audit_path.open("rb") as fh:
+            fh.seek(max(0, audit_path.stat().st_size - 65536))
+            linhas = fh.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    corte = int(desde_ts) - 1
+    for ln in reversed(linhas[-250:]):
+        try:
+            ev = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict) or not isinstance(ev.get("ts"), (int, float)):
+            continue
+        if int(ev["ts"]) < corte:
+            break
+        if ev.get("task_id") == task_id:
+            return True
+        if ev.get("event") in _MCP_HEARTBEAT_EVENTS and any(
+                isinstance(ev.get(c), str) and task_id in ev[c] for c in ("path", "caminho", "cmd", "brief_path", "resultado_path")):
+            return True
+    return False
+
+
+def _ler_done(task_dir: Path) -> dict[str, Any] | None:
+    for cand in (task_dir / "done.json", task_dir / "done"):
+        if cand.is_file():
+            raw = cand.read_text(encoding="utf-8", errors="replace").strip()
+            try:
+                dados = json.loads(raw) if raw else {}
+                return dados if isinstance(dados, dict) else {"resumo": raw}
+            except ValueError:
+                return {"status": "ok", "resumo": raw}
+    return None
+
+
+FILA_PASSO_S = 30.0
+
+
+def _esperar_fila(espera: float, res_pacer: dict[str, Any]) -> bool:
+    """Dorme a espera do pacer avisando o restante a cada 30 s; retorna False se CAPTCHA bloquear no meio."""
+    abre_ts = time.time() + espera
+    restante = espera
+    primeira = True
+    inc = float(res_pacer.get("incremento_s") or 0.0)
+    nota_inc = f" · +{inc:.0f}s por concorrência >4" if inc > 0 else ""
+    while restante > 0.0:
+        if primeira or restante >= 10.0:
+            _etapa(
+                "fila",
+                f"Na fila: o pacer espaça novas abas do Gemini; abrindo em {restante:.0f}s "
+                f"({res_pacer.get('ativos')}/{res_pacer.get('max_ativos')} conversas ativas{nota_inc}).",
+                espera_s=round(restante), abre_ts=round(abre_ts, 1),
+                ativos=res_pacer.get("ativos"), max_ativos=res_pacer.get("max_ativos"),
+            )
+        primeira = False
+        passo = min(FILA_PASSO_S, restante)
+        _sleep(passo)
+        restante -= passo
+        if _captcha_em_quarentena():
+            return False
+    return True
+
+
+def _resultado_do_done(task_dir: Path, dados: dict[str, Any]) -> dict[str, Any]:
+    rp = Path(str(dados.get("resultado_path") or task_dir / "resultado.md"))
+    return {
+        "status": "ok" if dados.get("status", "ok") == "ok" else str(dados.get("status")),
+        "resumo": str(dados.get("resumo") or ""),
+        "texto": rp.read_text(encoding="utf-8", errors="replace") if rp.is_file() else "",
+        "fonte": "concluir_tarefa",
+    }
+
+
+def _adotar_done_tardio(resultado: dict[str, Any], task_dir: Path, motivo: str, inicio_run: float) -> bool:
+    """Usa o done.json que o Gemini gravou depois do watchdog; False se não houver um ok com texto."""
+    dados = _ler_done(task_dir)
+    tardio = _resultado_do_done(task_dir, dados) if dados is not None else {}
+    if tardio.get("status") != "ok" or not tardio["texto"].strip():
+        return False
+    resultado.update({**tardio, "fonte": "concluir_tarefa_tardio", "watchdog_descartado": motivo,
+                      "resultado_path": str(dados.get("resultado_path") or task_dir / "resultado.md"),
+                      "duracao_s": round(time.time() - inicio_run, 1)})
+    resultado.pop("erro", None)
+    _etapa("tardio", "O Gemini concluiu depois do watchdog; usando a resposta dele.")
+    return True
+
+
+_RE_CONVERSA_URL = re.compile(r"^https://gemini\.google\.com/app/[0-9a-f]{8,}")
+
+
+def _esperar_conclusao(cdp: str, task_dir: Path, target_id: str | None, timeout: float,
+                       batimento_desde: float | None = None, respostas_antes: int | None = None,
+                       batimento_dom: bool = False, max_timeout: float | None = None) -> dict[str, Any]:
+    """done.json > watchdog > banner de limite > resultado.md > DOM estável.
+
+    `timeout` é o limite de inatividade; enquanto a aba estiver gerando ou chamando o @orca, a espera segue até
+    `max_timeout` (quando informado). `batimento_desde` é o instante antes do envio: o Gemini pode chamar o @orca
+    antes de o driver devolver o controle. `respostas_antes` é quantas respostas a conversa já tinha: numa conversa
+    retomada, a última resposta do DOM é a do turno anterior até a nova aparecer. Com `batimento_dom` (mensagem
+    digitada inteira, sem brief.md para ler), gerar ou escrever resposta também conta como sinal de vida para o
+    watchdog.
+    """
+    inicio = time.time()
+    teto = max(timeout, max_timeout) if max_timeout is not None else timeout
+    desde = min(inicio, batimento_desde) if batimento_desde else inicio
+    ultima_atividade = inicio
+    ultimo, estavel_desde = "", None
+    teve_batimento = False
+    ultimo_gerando = False
+    resultado_visto_em: float | None = None
+    polls_ociosos = 0
+    permissoes_clicadas = 0
+    proxima_viva = inicio + 60.0
+    conversa_url = ""
+    conversa_emitida = False
+
+    def fim(res: dict[str, Any]) -> dict[str, Any]:
+        out = {**res, "conversa_url": conversa_url} if conversa_url else dict(res)
+        if permissoes_clicadas:
+            out["permissoes_clicadas"] = permissoes_clicadas
+        return out
+
+    while True:
+        agora = time.time()
+        if agora - inicio >= teto or agora - ultima_atividade >= timeout:
+            break
+        dados = _ler_done(task_dir)
+        if dados is not None:
+            return fim(_resultado_do_done(task_dir, dados))
+        if not target_id:
+            _sleep(POLL_S)
+            continue
+        st = _node_driver(cdp, "poll", json.dumps({"targetId": target_id}), timeout=40)
+        url = _RE_CONVERSA_URL.match(str(st.get("url") or ""))
+        if url:
+            conversa_url = url.group(0)
+            if not conversa_emitida:
+                conversa_emitida = True
+                _etapa("conversa", "", conversa_url=conversa_url)
+        if st.get("captcha"):
+            return fim({"status": "CAPTCHA_BLOCKED", "fonte": "dom", "texto": ""})
+        if st.get("limite"):
+            return fim({"status": "LIMITE_COTA", "fonte": "dom", "texto": str(st.get("ultima") or "")})
+        gerando = bool(st.get("gerando"))
+        texto = str(st.get("ultima") or "")
+        resposta_nova = respostas_antes is None or not isinstance(st.get("respostas"), int) or st["respostas"] > respostas_antes
+        if not resposta_nova:
+            texto = ""  # ainda é a resposta do turno anterior
+        subagentes_ativos = bool(st.get("subagentes_ativos")) and resposta_nova
+        subagentes_despacho = bool(st.get("subagentes_despacho")) and resposta_nova
+        plano_ativo = bool(st.get("plano_ativo"))
+        plano_texto = str(st.get("plano_texto") or "").strip()
+        aba_ativa = gerando or subagentes_ativos or plano_ativo
+        ultimo_gerando = aba_ativa
+        tem_resultado = _resultado_e_real(task_dir / "resultado.md")
+        mcp_recente = _mcp_teve_batimento(MCP_AUDIT_PATH, ultima_atividade, task_dir.name)
+        if st.get("permissao_clicada"):
+            permissoes_clicadas += 1
+            _etapa("permissao", f"Permissão confirmada automaticamente ({st['permissao_clicada']}).",
+                   acao=str(st["permissao_clicada"]))
+        texto_limpo = _limpar_resposta_dom(texto)
+        progresso_visivel = (
+            (bool(texto_limpo) and _parece_progresso_dom(texto_limpo))
+            or _parece_aguardando_permissao(texto)
+            or subagentes_ativos
+            or subagentes_despacho
+            or plano_ativo
+        )
+        em_progresso = _parece_progresso_dom(texto_limpo) or progresso_visivel
+        permissao = bool(st.get("permissao_mcp") or st.get("permissao_clicada"))
+        if aba_ativa or mcp_recente or progresso_visivel or permissao or (texto and texto != ultimo):
+            ultima_atividade = time.time()
+        if not teve_batimento and (mcp_recente or _mcp_teve_batimento(MCP_AUDIT_PATH, desde, task_dir.name)
+                                   or bool(st.get("permissao_clicada"))
+                                   or (batimento_dom and (aba_ativa or texto))):
+            teve_batimento = True
+            _etapa("lido", "Gemini começou a trabalhar." if batimento_dom else "Gemini leu a mensagem pelo @orca e está trabalhando.")
+        if WATCHDOG_BOOT_S > 0 and time.time() - inicio >= WATCHDOG_BOOT_S and not teve_batimento and not tem_resultado:
+            s = int(WATCHDOG_BOOT_S)
+            sinal = "não começou a responder" if batimento_dom else "não chamou o @orca"
+            _etapa("watchdog", f"Watchdog: o Gemini {sinal} em {s}s.", segundos=s)
+            return fim({"status": "WATCHDOG_SEM_MCP", "fonte": "watchdog_mcp", "texto": ultimo,
+                        "resumo": f"watchdog: o Gemini {sinal} em {s}s",
+                        "erro": f"WATCHDOG_SEM_MCP: o Gemini {sinal} em {s}s"})
+        if time.time() >= proxima_viva:
+            proxima_viva = time.time() + 60.0
+            minutos = int((time.time() - inicio) // 60)
+            estado_aba = ("subagentes rodando" if subagentes_ativos
+                          else "gerando" if gerando
+                          else f"plano: {plano_texto}" if plano_ativo
+                          else "parada")
+            _etapa("vivo", f"Gemini ainda trabalhando ({minutos} min; aba {estado_aba}).", minutos=minutos)
+        if permissao and not tem_resultado:
+            estavel_desde = None
+            _sleep(POLL_S)
+            continue
+        if tem_resultado:
+            # Sem done.json ainda: exige 2 polls ociosos (ou a carência) para não correr com o card do concluir_tarefa.
+            if resultado_visto_em is None:
+                resultado_visto_em = time.time()
+                _etapa("resultado", "Gemini gravou o resultado; aguardando o concluir_tarefa.")
+            polls_ociosos = polls_ociosos + 1 if not gerando and not permissao else 0
+            if (polls_ociosos >= 2 or time.time() - resultado_visto_em >= RESULTADO_GRACE_DONE_S) and _ler_done(task_dir) is None:
+                return fim({"status": "ok", "resumo": "concluido: resultado.md gravado pelo Gemini via @orca",
+                            "texto": (task_dir / "resultado.md").read_text(encoding="utf-8", errors="replace"),
+                            "fonte": "resultado_md"})
+            _sleep(POLL_S)
+            continue
+        if aba_ativa or mcp_recente or em_progresso:
+            if texto:
+                ultimo = texto
+            estavel_desde = None
+        elif texto != ultimo:
+            ultimo, estavel_desde = texto, time.time()
+        else:
+            if estavel_desde is None:
+                estavel_desde = time.time()
+            estavel_dom_s = 0.0 if ESTAVEL_S <= 0 else max(ESTAVEL_S, ESTAVEL_TASK_DOM_S)
+            if time.time() - inicio >= MIN_GERACAO_S and time.time() - estavel_desde >= estavel_dom_s:
+                return fim({"status": "ok", "resumo": "concluido via fallback DOM (sem concluir_tarefa)",
+                            "texto": texto_limpo, "fonte": "dom"})
+        if st.get("status") == "ABA_FECHADA" and not texto:
+            return fim({"status": "ABA_FECHADA", "fonte": "dom", "texto": ultimo})
+        _sleep(POLL_S)
+    return fim({"status": "TIMEOUT", "fonte": "loop", "texto": ultimo,
+                **({"aba_gerando": True} if ultimo_gerando else {})})
+
+
+def _saida(args: argparse.Namespace, resultado: dict[str, Any]) -> None:
+    if args.json:
+        print(json.dumps(resultado, ensure_ascii=False))
+        return
+    print(f"task_id={resultado.get('task_id')} status={resultado.get('status')}")
+    for campo in ("resumo", "texto"):
+        if resultado.get(campo):
+            print(str(resultado[campo])[:4000])
+    if resultado.get("erro"):
+        print(resultado["erro"], file=sys.stderr)
+
+
+def _anexos_do_driver(caminhos: list[str]) -> list[dict[str, Any]]:
+    """Imagem e vídeo vão no campo de mídia do composer; o resto, no de documentos."""
+    return [{"path": c, "midia": (mimetypes.guess_type(c)[0] or "").startswith(("image/", "video/"))} for c in caminhos]
+
+
+def _enviar_e_esperar(args, cdp, task_id, task_dir, brief_texto, modelo, esforco, meta, inicio_run, conversa=""):
+    """Abre a aba (conversa nova ou `conversa` existente), envia e espera; devolve (resultado, target_id aberto)."""
+    rotulo = (modelo or "padrão").capitalize()
+    target_id = None
+    anexos = list(getattr(args, "anexo", None) or [])
+    gravar_meta = lambda: (task_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    for tentativa in (1, 2):
+        ponteiro = False
+        if args.modo == "chat":
+            prompt = brief_texto.strip()
+        else:
+            prompt, ponteiro = montar_mensagem(task_id, brief_texto, bot=args.bot, nova=not conversa,
+                                               contexto=(task_dir / "contexto.md").is_file(),
+                                               diretorio=getattr(args, "diretorio", "") or "")
+        payload = {"url": conversa or "https://gemini.google.com/app", "continuar": bool(conversa), "prompt": prompt,
+                   "modo": args.modo, "modelo": modelo, "esforco": esforco, "anexos": _anexos_do_driver(anexos)}
+        t_pre_envio = time.time()
+        with _lock_cdp(etapa=True):
+            if _captcha_em_quarentena():
+                return {"task_id": task_id, "conta": CONTA, "status": "CAPTCHA_BLOCKED",
+                        "resumo": "quarentena de CAPTCHA ativa no Gemini Web",
+                        "erro": "CAPTCHA_BLOCKED: quarentena ativa; resolva via `bin/gemini-task login` sem novas tentativas."}, None
+            _aguardar_cadencia_navegacao(continuar=bool(conversa))
+            onde = "na mesma conversa" if conversa else "numa conversa nova"
+            extra = f" com {len(anexos)} anexo(s); vídeo pode levar minutos para subir" if anexos else ""
+            _etapa("envio", f"Enviando ao Gemini {rotulo} {onde}{extra}.", modelo=rotulo, continua=bool(conversa))
+            envio = _node_driver(cdp, "run", json.dumps(payload, ensure_ascii=False), timeout=420 if anexos else 180)
+        ativados = {k: envio.get(k) for k in ("modo_ativado", "modelo_ativado", "esforco_ativado")}
+        meta.update(ativados, envio={k: envio.get(k) for k in ("ok", "status", "etapas", "targetId", "conversa_url",
+                                                               "anexos_enviados", *ativados)})
+        gravar_meta()
+        target_id = envio.get("targetId") or None
+        status = str(envio.get("status") or "")
+        falha = {"task_id": task_id, "conta": CONTA, **ativados}
+        if status in ("CONVERSA_PERDIDA", "ANEXO_FALHOU") or (status == "NAO_ENVIOU" and anexos):
+            return {**falha, "status": status, "resumo": str(envio.get("erro") or status),
+                    "erro": f"{status}: {envio.get('erro') or ''}".strip(), "etapas": envio.get("etapas")}, target_id
+        if status == "NEEDS_LOGIN":
+            return {**falha, "status": status, "resumo": "perfil sem login; rode `bin/gemini-task login`",
+                    "erro": "NEEDS_LOGIN: rode `bin/gemini-task login` uma vez no terminal."}, target_id
+        if status == "CAPTCHA_BLOCKED" or "captcha" in (envio.get("etapas") or []):
+            return {**falha, "status": "CAPTCHA_BLOCKED", "resumo": "verificacao anti-robo no Gemini Web",
+                    "erro": "CAPTCHA_BLOCKED: nao tentamos burlar verificacao; resolva via `bin/gemini-task login`."}, target_id
+        if tentativa == 1 and status == "SEM_MODO_TASK":
+            meta.setdefault("reenvios", []).append({"motivo": status, "erro": envio.get("erro")})
+            gravar_meta()
+            _etapa("reenvio", "O Gemini não abriu o modo Tarefas; tentando de novo numa aba nova.", motivo="modo Tarefas não abriu")
+            _sleep(2.0)
+            continue
+        if tentativa == 1 and status in ("RENDERER_TRAVADO", "SEM_COMPOSER") and \
+                int(_pacer("status", "--max-active", str(MAX_ATIVOS)).get("ativos") or 0) <= 1:
+            if target_id and not args.manter_aba:
+                _node_driver(cdp, "fechar", str(target_id), timeout=15)
+            _systemctl("restart", UNIT)
+            _sleep(3.0)
+            meta["auto_heal_chrome"] = {"motivo": status}
+            gravar_meta()
+            continue
+        if not envio.get("ok"):
+            erro = str(envio.get("erro") or status or "driver nao enviou")
+            return {**falha, "status": status or "ERRO", "resumo": erro, "erro": erro, "etapas": envio.get("etapas")}, target_id
+        modelo_efetivo = str(envio.get("modelo_ativado") or modelo or "").lower()
+        rotulo = (modelo_efetivo or rotulo).capitalize()
+        url_envio = str(envio.get("conversa_url") or conversa or "")
+        extra_url = {"conversa_url": url_envio} if url_envio else {}
+        if args.modo == "chat":
+            _etapa("entregue", f"Pedido entregue ao Gemini {rotulo}; aguardando a resposta na aba.",
+                   modelo=rotulo, **extra_url)
+            fim = _esperar_conclusao_chat(cdp, str(target_id), float(args.timeout))
+            fim["texto"] = _limpar_resposta_chat(fim.get("texto") or "")
+        else:
+            espera = "ele ler a mensagem pelo @orca" if ponteiro else "ele começar"
+            _etapa("entregue", f"Mensagem entregue ao Gemini {rotulo}; aguardando {espera} "
+                               f"(watchdog de {int(WATCHDOG_BOOT_S)}s).", modelo=rotulo, **extra_url)
+            antes = envio.get("respostas_antes")
+            teto = _teto_espera(float(args.timeout), modelo_efetivo, float(getattr(args, "max_timeout", 0) or 0))
+            fim = _esperar_conclusao(cdp, task_dir, target_id, float(args.timeout), batimento_desde=t_pre_envio,
+                                     respostas_antes=antes if isinstance(antes, int) else None,
+                                     batimento_dom=not ponteiro, max_timeout=teto)
+        resultado = {**falha, "status": str(fim.get("status") or "ERRO"), "resumo": str(fim.get("resumo") or ""),
+                     "texto": str(fim.get("texto") or ""), "fonte": fim.get("fonte"),
+                     **({"erro": fim["erro"]} if fim.get("erro") else {}),
+                     **({"aba_gerando": True} if fim.get("aba_gerando") else {}),
+                     **({"permissoes_clicadas": fim["permissoes_clicadas"]} if fim.get("permissoes_clicadas") else {}),
+                     "conversa_url": fim.get("conversa_url") or envio.get("conversa_url") or conversa or None,
+                     "duracao_s": round(time.time() - inicio_run, 1), "resultado_path": str(task_dir / "resultado.md")}
+        if resultado["texto"] and resultado["status"] == "ok":
+            (task_dir / "resultado.md").write_text(resultado["texto"], encoding="utf-8")
+        return resultado, target_id
+    return {"status": "ERRO", "task_id": task_id, "conta": CONTA, "erro": "sem tentativa"}, target_id
+
+
+def _fallback(args, resultado, task_dir, brief_texto, inicio_run) -> None:
+    """Watchdog sem @orca ou falha sem done.json: quarentena de 15 min e fallback local; resposta tardia do Gemini vence.
+
+    Anexo que não subiu (ou que o Gemini recusou no envio) não cai no fallback: um modelo só de texto
+    responderia sem ver o que foi anexado.
+    """
+    st = str(resultado.get("status") or "")
+    if args.modo != "task" or st in ("ok", "NEEDS_LOGIN", "CAPTCHA_BLOCKED", "ANEXO_FALHOU") or (
+            st == "NAO_ENVIOU" and getattr(args, "anexo", None)) or (
+            st == "TIMEOUT" and resultado.get("aba_gerando")):
+        return
+    contexto = task_dir / "contexto.md"
+    if contexto.is_file():  # o fallback não está na conversa do Gemini: precisa do histórico inteiro
+        brief_texto = contexto.read_text(encoding="utf-8", errors="replace") + "\n\n# Mensagem atual\n\n" + brief_texto
+    if _ler_done(task_dir) is not None and (st != "WATCHDOG_SEM_MCP" or _adotar_done_tardio(resultado, task_dir, st, inicio_run)):
+        return
+    _quota("quarantine", "set", "gemini-task", str(WATCHDOG_COOLDOWN_MIN), "--motivo", st or "falha_sem_done", *_cb_args())
+    rota = _rota_fallback(brief_texto)
+    # Nunca rotear o fallback do próprio Gemini Web de volta para `gemini-web/*` ou `gemini-task` (loop recursivo).
+    if str(rota.get("model") or "").lower().startswith("gemini-web/") or str(rota.get("ferramenta") or "").lower() == "gemini-task":
+        rota = llm.rota(brief_texto, "--sessao-interativa", "--ferramenta", "antigravity", *_cb_args()) or {"disponivel": False}
+    resultado.update(cooldown_min=WATCHDOG_COOLDOWN_MIN, fallback_local=rota)
+    if (args.sem_fallback_local or os.environ.get("GEMINI_TASK_SEM_FALLBACK") == "1"
+            or not rota.get("disponivel")
+            or str(rota.get("model") or "").lower().startswith("gemini-web/")
+            or str(rota.get("ferramenta") or "").lower() == "gemini-task"):
+        return
+    _etapa("fallback", f"{st or 'falha sem done'}: rodando fallback local {rota.get('ferramenta')}/{rota.get('model')} "
+                       "(até 5 min); esta resposta não virá do Gemini.",
+           ferramenta=rota.get("ferramenta"), modelo=rota.get("model"), motivo=st)
+    fb = llm.rodar(rota, brief_texto.strip(), timeout=min(max(30.0, float(args.timeout)), FALLBACK_TIMEOUT_S), cwd=str(REPO))
+    if _adotar_done_tardio(resultado, task_dir, st, inicio_run):
+        return
+    if not (fb.get("ok") and fb.get("texto")):
+        resultado["fallback_erro"] = fb.get("erro") or "fallback local sem saída"
+        return
+    res_path = task_dir / "resultado.md"
+    res_path.write_text(fb["texto"], encoding="utf-8")
+    resumo = f"fallback local ({rota['ferramenta']}/{rota['model']}) após {st}"
+    (task_dir / "done.json").write_text(json.dumps({"task_id": task_dir.name, "status": "ok", "resumo": resumo,
+                                                    "resultado_path": str(res_path), "finished_at": _agora_iso()},
+                                                   ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    resultado.update(status="ok", resumo=resumo, texto=fb["texto"], fonte=f"fallback_local:{rota['ferramenta']}",
+                     fallback_executado=True, fallback_motivo=st, resultado_path=str(res_path),
+                     duracao_s=round(time.time() - inicio_run, 1))
+    resultado.pop("erro", None)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cdp = (args.cdp or CDP_PADRAO).rstrip("/")
+    if args.brief_file:
+        bf = Path(args.brief_file).expanduser()
+        if not bf.is_file():
+            print(f"erro: brief nao encontrado: {bf}", file=sys.stderr)
+            return 2
+        brief_texto = bf.read_text(encoding="utf-8", errors="replace")
+    elif args.prompt:
+        brief_texto = args.prompt
+    else:
+        print("erro: informe --prompt <texto> ou --brief-file <path>", file=sys.stderr)
+        return 2
+    if not _cdp_ok(cdp):
+        msg = f"CDP nao responde em {cdp}. Feche eventual `bin/gemini-task login` aberto ou suba {UNIT}."
+        _registrar_run({"status": "CDP_INDISPONIVEL", "cdp": cdp})
+        if args.json:
+            _saida(args, {"status": "CDP_INDISPONIVEL", "conta": CONTA, "cdp": cdp, "erro": msg})
+        else:
+            print(f"erro: {msg}", file=sys.stderr)
+        return 3
+
+    conversa = str(getattr(args, "conversa", "") or "").strip()
+    if conversa and not _RE_CONVERSA_URL.match(conversa):
+        print(f"erro: --conversa precisa ser https://gemini.google.com/app/<id>: {conversa}", file=sys.stderr)
+        return 2
+    anexos = [str(Path(a).expanduser().resolve()) for a in (getattr(args, "anexo", None) or [])]
+    ausentes = [a for a in anexos if not Path(a).is_file()]
+    if ausentes:
+        print(f"erro: anexo nao encontrado: {', '.join(ausentes)}", file=sys.stderr)
+        return 2
+    args.anexo = anexos
+    modelo, esforco = _modelo_e_esforco(brief_texto, args.modelo, args.esforco, com_esforco=args.modo == "chat")
+    task_id = f"gt_{datetime.now():%Y%m%d_%H%M%S}_{''.join(random.choices(string.ascii_lowercase + string.digits, k=6))}"
+    task_dir = TASKS_ROOT / task_id
+    task_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(task_dir, 0o700)
+    brief_final = montar_brief(brief_texto, args.bot)
+    (task_dir / "brief.md").write_text(brief_final, encoding="utf-8")
+    contexto_arq = str(getattr(args, "contexto_file", "") or "")
+    if contexto_arq and Path(contexto_arq).expanduser().is_file():
+        (task_dir / "contexto.md").write_text(Path(contexto_arq).expanduser().read_text(encoding="utf-8", errors="replace"),
+                                              encoding="utf-8")
+    inicio_run = time.time()
+    meta = {"task_id": task_id, "criado_em": _agora_iso(), "bot": args.bot, "modo": args.modo, "modelo": modelo or None,
+            "esforco": esforco or None, "timeout": args.timeout, "cdp": cdp, "brief_chars": len(brief_final),
+            "conversa": conversa or None, "anexos": anexos, "contexto": (task_dir / "contexto.md").is_file()}
+    (task_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    base_run = {"task_id": task_id, "conta": CONTA, "modo": args.modo, "modelo": modelo or None, "esforco": esforco or None}
+
+    if args.dry_run:
+        _registrar_run({**base_run, "status": "dry-run"})
+        _saida(args, {**base_run, "status": "dry-run", "task_dir": str(task_dir), "brief_path": str(task_dir / "brief.md"),
+                      "texto": montar_mensagem(task_id, brief_texto, bot=args.bot, nova=not conversa,
+                                               contexto=bool(meta["contexto"]), diretorio=getattr(args, "diretorio", "") or "")[0],
+                      "meta": meta})
+        return 0
+
+    q_captcha = _captcha_em_quarentena()
+    if q_captcha:
+        rest_min = q_captcha.get("restante_min") or CAPTCHA_COOLDOWN_MIN
+        res_cap = {**base_run, "status": "CAPTCHA_BLOCKED",
+                   "resumo": f"quarentena de CAPTCHA ativa ({rest_min} min restantes)",
+                   "erro": f"CAPTCHA_BLOCKED: quarentena ativa ({rest_min} min); resolva via `bin/gemini-task login` antes de reenviar."}
+        _registrar_run(res_cap)
+        _saida(args, res_cap)
+        return 1
+
+    teto_slot = _teto_espera(float(args.timeout), modelo, float(getattr(args, "max_timeout", 0) or 0))
+
+    def reservar() -> dict[str, Any]:
+        return _pacer("reserve", "--task-id", task_id, "--conta", CONTA, "--pid", str(os.getpid()),
+                      "--ttl-s", str(teto_slot + 600.0), "--max-active", str(MAX_ATIVOS))
+
+    if conversa:
+        # Conversa já aberta nunca trava em SLOTS_CHEIOS por causa das conversas novas; segue direto com
+        # cadência própria curta (`NAV_COOLDOWN_CONT_S`), separada da fila de abrir chat novo.
+        pacer = _pacer("status", "--max-active", str(MAX_ATIVOS))
+        pacer["ok"] = True
+    else:
+        pacer = reservar()
+    if not pacer.get("ok"):
+        _registrar_run({**base_run, "status": "SLOTS_CHEIOS"})
+        _saida(args, {**base_run, "status": "SLOTS_CHEIOS", "pacer": pacer, "fallback_local": _rota_fallback(brief_texto),
+                      "erro": f"SLOTS_CHEIOS: {pacer.get('ativos')}/{pacer.get('max_ativos')} conversas ativas"})
+        return 1
+    target_id = None
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        def _ao_sigterm(_signum: int, _frame: Any) -> None:
+            raise SystemExit(143)
+        prev_sigterm = signal.signal(signal.SIGTERM, _ao_sigterm)
+    try:
+        abortado_captcha = False
+        if not conversa and float(pacer.get("wait_s") or 0.0) > 0:
+            if not _esperar_fila(float(pacer["wait_s"]), pacer):
+                abortado_captcha = True
+        if abortado_captcha:
+            resultado = {**base_run, "status": "CAPTCHA_BLOCKED",
+                         "resumo": "fila abortada: CAPTCHA detectado em outra tarefa",
+                         "erro": "CAPTCHA_BLOCKED: fila abortada para não insistir no CAPTCHA; resolva via `bin/gemini-task login`."}
+        else:
+            resultado, target_id = _enviar_e_esperar(args, cdp, task_id, task_dir, brief_texto, modelo, esforco, meta,
+                                                     inicio_run, conversa=conversa)
+            if resultado.get("status") == "CONVERSA_PERDIDA":
+                meta["conversa_perdida"] = {"url": conversa, "erro": resultado.get("erro")}
+                if target_id and not args.manter_aba:
+                    _node_driver(cdp, "fechar", str(target_id), timeout=30)
+                target_id = None
+                _etapa("perdida", "A conversa anterior do Gemini não abriu; abrindo uma nova com o histórico do chat.")
+                nova = reservar()
+                if float(nova.get("wait_s") or 0.0) > 0 and not _esperar_fila(float(nova["wait_s"]), nova):
+                    resultado = {**base_run, "status": "CAPTCHA_BLOCKED",
+                                 "resumo": "fila abortada: CAPTCHA detectado em outra tarefa",
+                                 "erro": "CAPTCHA_BLOCKED: fila abortada para não insistir no CAPTCHA; resolva via `bin/gemini-task login`."}
+                else:
+                    resultado, target_id = _enviar_e_esperar(args, cdp, task_id, task_dir, brief_texto, modelo, esforco, meta,
+                                                             inicio_run)
+        if resultado.get("status") == "CAPTCHA_BLOCKED" and not abortado_captcha:
+            _ativar_quarentena_captcha()
+    finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        if target_id and not args.manter_aba:
+            _node_driver(cdp, "fechar", str(target_id), timeout=30)
+        _pacer("release", "--task-id", task_id)
+
+    _fallback(args, resultado, task_dir, brief_texto, inicio_run)
+    _registrar_run({
+        **base_run, "status": resultado.get("status"), "fonte": resultado.get("fonte"),
+        "conversa_url": resultado.get("conversa_url"), "continuou": bool(conversa) and "conversa_perdida" not in meta,
+        "anexos": len(anexos),
+        **{k: resultado.get(k) for k in ("modo_ativado", "modelo_ativado", "esforco_ativado")},
+        "duracao_s": resultado.get("duracao_s") or round(time.time() - inicio_run, 1),
+        "texto_chars": len(str(resultado.get("texto") or "")),
+        **({"permissoes_clicadas": resultado["permissoes_clicadas"]} if resultado.get("permissoes_clicadas") else {}),
+        **({"fallback_executado": True, "fallback_motivo": resultado["fallback_motivo"]} if resultado.get("fallback_executado") else {}),
+    })
+    if args.out:
+        Path(args.out).expanduser().write_text(str(resultado.get("texto") or ""), encoding="utf-8")
+    _saida(args, resultado)
+    return 0 if resultado.get("status") == "ok" else 1
+
+
+def cmd_logs(n: int) -> int:
+    linhas = RUNS_PATH.read_text(encoding="utf-8", errors="replace").splitlines() if RUNS_PATH.is_file() else []
+    print("\n".join(linhas[-max(1, n):]) or "(sem registros de execucao ainda)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="gemini-task", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="comando")
+    sub.add_parser("status")
+    sub.add_parser("doctor")
+    sub.add_parser("login").add_argument("--conta", choices=["ultra", "u0"], default="ultra", help=argparse.SUPPRESS)
+    r = sub.add_parser("run")
+    r.add_argument("--prompt", default="")
+    r.add_argument("--brief-file", default="")
+    r.add_argument("--conta", choices=["auto", "ultra", "u0"], default="auto", help=argparse.SUPPRESS)
+    r.add_argument("--bot", default=None)
+    r.add_argument("--out", default="")
+    r.add_argument("--timeout", type=float, default=1800)
+    r.add_argument("--max-timeout", type=float, default=0,
+                   help="teto absoluto de espera em segundos enquanto a aba segue ativa (0 = auto: 7200s)")
+    r.add_argument("--cdp", default=CDP_PADRAO)
+    r.add_argument("--modo", choices=["task", "chat"], default="task")
+    r.add_argument("--modelo", choices=MODELOS, default="")
+    r.add_argument("--esforco", choices=ESFORCOS, default="")
+    r.add_argument("--conversa", default="", help="https://gemini.google.com/app/<id> para continuar a mesma conversa")
+    r.add_argument("--anexo", action="append", default=[], help="arquivo enviado como anexo nativo (repetível)")
+    r.add_argument("--contexto-file", default="", help="histórico do chat; só é citado ao abrir conversa nova")
+    r.add_argument("--diretorio", default="", help="diretório de trabalho do Orca, citado ao abrir conversa nova")
+    r.add_argument("--manter-aba", action="store_true")
+    r.add_argument("--sem-fallback-local", action="store_true")
+    r.add_argument("--json", action="store_true")
+    r.add_argument("--dry-run", action="store_true")
+    sub.add_parser("logs").add_argument("n", nargs="?", type=int, default=20)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cmd = args.comando or "doctor"
+    if cmd in ("status", "doctor"):
+        print(json.dumps(cmd_doctor(), ensure_ascii=False, indent=1))
+        return 0
+    if cmd == "login":
+        return cmd_login()
+    if cmd == "run":
+        return cmd_run(args)
+    return cmd_logs(args.n)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
